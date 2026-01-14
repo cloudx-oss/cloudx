@@ -1,0 +1,57 @@
+FROM public.ecr.aws/lambda/python:3.11 as builder
+
+# Receive extra index URL as build argument
+ARG PIP_EXTRA_INDEX_URL=""
+ARG GIT_TOKEN=""
+
+# Install Git which is needed for pip to clone GitHub repos
+RUN yum install -y git
+
+# Install pip
+RUN pip install --upgrade pip
+
+# Force git to use the token when accessing github.com
+RUN git config --global url."https://${GIT_TOKEN}@github.com/".insteadOf "https://github.com/"
+
+# Copy project files
+COPY . .
+
+# Copy each app's requirements to a separate directory to avoid name conflicts
+RUN for dir in ./apps/*; do \
+      if [ -d "$dir" ]; then \
+        app_name=$(basename "$dir"); \
+        mkdir -p "./app-requirements/$app_name"; \
+        cp "$dir"/requirements*.txt "./app-requirements/$app_name/" 2>/dev/null || true; \
+      fi \
+    done
+
+# Install dependencies from all requirement files with GitHub access
+RUN for app_dir in ./app-requirements/*; do \
+      if [ -d "$app_dir" ]; then \
+        echo "Installing dependencies for $(basename "$app_dir")"; \
+        for req_file in "$app_dir"/*.txt; do \
+          if [ -f "$req_file" ]; then \
+            if [ -n "$PIP_EXTRA_INDEX_URL" ]; then \
+              echo "Installing with extra index: $PIP_EXTRA_INDEX_URL"; \
+              pip install --no-cache-dir --extra-index-url "$PIP_EXTRA_INDEX_URL" -r "$req_file" --target /python; \
+            else \
+              echo "Installing without extra index"; \
+              pip install --no-cache-dir -r "$req_file" --target /python; \
+            fi; \
+          fi; \
+        done; \
+      fi; \
+    done && rm -rf ./app-requirements
+
+    
+# Final stage
+FROM public.ecr.aws/lambda/python:3.11
+
+# Copy installed packages from builder stage
+COPY --from=builder /python /var/runtime
+
+# Copy function code 
+COPY . ${LAMBDA_TASK_ROOT}
+
+# Set the CMD to your handler
+CMD [ "app.handler" ]

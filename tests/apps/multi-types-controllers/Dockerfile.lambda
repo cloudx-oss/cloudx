@@ -1,0 +1,40 @@
+FROM public.ecr.aws/lambda/python:3.11 as builder
+
+# Receive extra index URL as build argument
+ARG PIP_EXTRA_INDEX_URL=""
+ARG GIT_TOKEN=""
+
+# Install Git which is needed for pip to clone GitHub repos
+RUN yum install -y git
+
+# Install pip
+RUN pip install --upgrade pip
+
+# Force git to use the token when accessing github.com
+RUN git config --global url."https://${GIT_TOKEN}@github.com/".insteadOf "https://github.com/"
+
+# Copy project files
+COPY . .
+
+# Process requirements and install dependencies
+RUN if [ -n "$PIP_EXTRA_INDEX_URL" ]; then \
+      echo "Installing with extra index: $PIP_EXTRA_INDEX_URL"; \
+      pip install --no-cache-dir --extra-index-url "$PIP_EXTRA_INDEX_URL" -r requirements.txt --target /python; \
+      pip install --no-cache-dir --extra-index-url "$PIP_EXTRA_INDEX_URL" -r requirements-dev.txt --target /python; \
+    else \
+      echo "Installing without extra index"; \
+      pip install --no-cache-dir -r requirements.txt --target /python; \
+      pip install --no-cache-dir -r requirements-dev.txt --target /python; \
+    fi
+
+# Final stage
+FROM public.ecr.aws/lambda/python:3.11
+
+# Copy installed packages from builder stage
+COPY --from=builder /python /var/runtime
+
+# Copy function code 
+COPY . ${LAMBDA_TASK_ROOT}
+
+# Set the CMD to your handler
+CMD [ "app.handler" ]

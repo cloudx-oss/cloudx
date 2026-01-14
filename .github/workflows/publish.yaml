@@ -1,0 +1,196 @@
+name: Publish package
+
+on:
+  workflow_dispatch:  # Allows manual triggering of this workflow
+
+permissions:
+  contents: write
+
+jobs:
+  metadata:
+    name: Get package detailes
+    env:
+      PKG_ACTION: TAG
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tagging.outputs.version }}
+      owner: ${{ steps.github.outputs.owner }}
+      homepage: ${{ steps.github.outputs.homepage }}
+      description: ${{ steps.package.outputs.description }}
+      name: ${{ steps.package.outputs.name }}
+
+    steps:
+      - uses: actions/checkout@v4
+      
+      - id: branch
+        name: Get branch info
+        run: |
+          BRANCH=$(git rev-parse --abbrev-ref HEAD)
+          echo "Publishing from branch: $BRANCH"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+      
+      - id: tagging
+        name: Tag and push current repo code
+        run: |
+          BRANCH="${{ steps.branch.outputs.branch }}"
+          BASE_VER=$(cat VERSION | xargs)
+          
+          # Tag is always just the base version (no branch suffix, no dev number)
+          TAG_VER="$BASE_VER"
+          
+          # Registration version: add branch suffix if not main
+          if [ "$BRANCH" != "main" ]; then
+            VER="${BASE_VER}+${BRANCH}"
+            echo "Tag version: $TAG_VER (base version only)"
+            echo "Registration version: $VER (with branch suffix)"
+          else
+            VER="$BASE_VER"
+            echo "Tag version: $TAG_VER"
+            echo "Registration version: $VER"
+          fi
+          
+          echo "Repository version: $VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          
+          git tag "$TAG_VER"
+          git pull --tags -f
+          git push origin "$TAG_VER"
+      
+      - id: github
+        name: Get Metadata from git
+        run: |
+          OWNER=$(git config --get remote.origin.url | sed -e 's/.*github.com[/:]//' -e 's/\/.*$//')
+          echo "Repository owner: $OWNER"
+          echo "owner=$OWNER" >> "$GITHUB_OUTPUT"
+          
+          HOMEPAGE=$(git config --get remote.origin.url | sed -e 's/^git@github.com:/https:\/\/github.com\//' -e 's/\.git$//')
+          echo "Repository homepage: $HOMEPAGE"
+          echo "homepage=$HOMEPAGE" >> "$GITHUB_OUTPUT"
+      
+      - id: package
+        name: Get Metadata from pyproject.toml
+        run: |
+          # Install toml parser
+          pip install toml
+          
+          # Extract name and description from pyproject.toml using Python
+          python3 << 'EOF'
+          import toml
+          import os
+          
+          with open('pyproject.toml', 'r') as f:
+              config = toml.load(f)
+          
+          name = config['project']['name']
+          description = config['project']['description']
+          
+          print(f"Package Name: {name}")
+          print(f"Description: {description}")
+          
+          # Write to GitHub output
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"name={name}\n")
+              f.write(f"description={description}\n")
+          EOF
+
+  test:
+    name: Run Tests
+    needs: [metadata]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Configure git for private dependencies
+        env:
+          GH_TOKEN: ${{ secrets.SAM_CI_ORG_TOKEN }}
+        run: git config --global url."https://$GH_TOKEN@github.com/".insteadOf "https://github.com/"
+      
+      - name: Install dependencies
+        run: make install-dev
+      
+      - name: Run tests
+        env:
+          PYTHONPATH: "${{ github.workspace }}"  # Ensure the root directory is included
+        run: |
+          ./.venv/bin/python -m pytest -s -x -ra --durations=10 -vv tests/
+  
+  publish:
+    needs: [metadata, test]
+    runs-on: ubuntu-latest
+    steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+      
+    - name: Checkout pypi-server repository
+      uses: actions/checkout@v4
+      with:
+        repository: GCH-SC/PyIndexServer
+        token: ${{ secrets.PY_INDEX_SERVER_TOKEN }}
+        ref: main
+        path: pypi-server
+
+    - name: Register
+      working-directory: pypi-server
+      env:
+        PKG_ACTION: REGISTER
+        PKG_NAME: ${{needs.metadata.outputs.name}}
+        PKG_VERSION: ${{needs.metadata.outputs.version}}
+        PKG_AUTHOR: ${{needs.metadata.outputs.owner}}
+        PKG_SHORT_DESC: ${{needs.metadata.outputs.description}}
+        PKG_HOMEPAGE: ${{needs.metadata.outputs.homepage}}
+      run: |
+        echo "name=$PKG_NAME"
+        echo "version=$PKG_VERSION"
+        # Update PyIndexServer script: extract tag version (before +) for git URLs
+        # This ensures git URLs point to the actual tag (without branch suffix)
+        python3 << 'EOF'
+        with open('.github/actions.py', 'r') as f:
+            content = f.read()
+        
+        # Add tag_version extraction and use it only in git URLs
+        import re
+        
+        # Add tag_version = version.split('+')[0] after version is set in register/update
+        content = re.sub(
+            r'(norm_version = normalize_version\(version\))',
+            r'\1\n    tag_version = version.split("+")[0] if "+" in str(version) else version',
+            content
+        )
+        
+        # Replace {version} with {tag_version} only in git URL f-strings
+        content = re.sub(
+            r"f'git\+(\{homepage\})@(\{version\})'",
+            r"f'git+\1@{tag_version}'",
+            content
+        )
+        content = re.sub(
+            r"f\"git\+(\{homepage\})@(\{version\})\"",
+            r"f\"git+\1@{tag_version}\"",
+            content
+        )
+        
+        with open('.github/actions.py', 'w') as f:
+            f.write(content)
+        EOF
+        pip install beautifulsoup4
+        python .github/actions.py 
+
+    - name: Commit and push pypi-server repository
+      working-directory: pypi-server
+      env:
+        PKG_NAME: ${{needs.metadata.outputs.name}}
+        PKG_VERSION: ${{needs.metadata.outputs.version}}
+      run: |
+        export COMMIT_MESSAGE="Register ${{ env.PKG_NAME }}::${{ env.PKG_VERSION }} in PyPi index"
+        git config user.name "GitHub Actions Bot"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add .
+        git commit -m "$COMMIT_MESSAGE"
+        git push
