@@ -76,13 +76,13 @@ behaviour remains deterministic.
 
 - **macOS / Linux**
   ```bash
-  python3 -m pip install cloudx-oss
-  python3 -m pip install --upgrade cloudx-oss
+  python3 -m pip install anana
+  python3 -m pip install --upgrade anana
   ```
 - **Windows**
   ```powershell
-  python -m pip install cloudx-oss
-  python -m pip install --upgrade cloudx-oss
+  python -m pip install anana
+  python -m pip install --upgrade anana
   ```
 
 ---
